@@ -1,0 +1,151 @@
+================================================================================
+          GUIDE: SCALING TO A MULTI-CAMERA MULTI-TARGET (MCMT) SETUP
+================================================================================
+
+1. DOES IT WORK OUT OF THE BOX RIGHT NOW?
+--------------------------------------------------------------------------------
+No. Currently, the system is designed as a Single-Camera Single-Target tracker:
+  - ByteTrack assigns local tracking IDs (1, 2, 3...) unique to Cam 1's frame.
+  - The SQLite database or local Re-ID memory maps local IDs to global IDs 
+    exclusively for that single camera stream.
+  - If a person leaves Cam 1 and enters Cam 2, they will be treated as a brand 
+    new person and assigned a new ID on Cam 2.
+
+To keep the ID the same when a person transitions from Camera 1 to Camera 2, 
+we need to implement "Multi-Camera Multi-Target (MCMT) Tracking".
+
+
+2. HOW MULTI-CAMERA TRACKING WORKS (THE MCMT ARCHITECTURE)
+--------------------------------------------------------------------------------
+To link a person across cameras, we move from a local camera tracking model to a 
+Distributed Hub-and-Spoke Architecture:
+
+                  +------------------+     +------------------+
+                  |  Camera Node 1   |     |  Camera Node 2   |
+                  |  (YOLO + Crop)   |     |  (YOLO + Crop)   |
+                  +--------+---------+     +--------+---------+
+                           |                        |
+                           | Send BBox Crops &      | Send BBox Crops &
+                           | Local Features         | Local Features
+                           v                        v
+                  +--------+------------------------+---------+
+                  |                                           |
+                  |     Central Association Server / API      |
+                  |                                           |
+                  +--------------------+----------------------+
+                                       |
+                                       v
+                        +--------------+--------------+
+                        |  Redis Cache / Feature DB   |
+                        |  (Global ID <-> Embeddings) |
+                        +-----------------------------+
+
+Step 1: Local Tracking & Feature Extraction (The Edge Nodes)
+  - Each camera node runs the local YOLO model and tracks bounding boxes locally.
+  - For every detected person, we crop their bounding box and pass it to a Re-ID 
+    Feature Extractor (like OSNet or ResNet18) to get a 512-dimensional vector.
+  - Instead of saving this locally, the edge node sends a JSON payload to a 
+    Central Server:
+    {
+      "camera_id": "cam_01",
+      "local_id": 4,
+      "timestamp": 1716120485.12,
+      "reid_features": [0.12, -0.04, ..., 0.85]
+    }
+
+Step 2: Central Association (The Hub)
+  - The Central Server receives the feature vectors from all cameras.
+  - It queries a central, high-speed in-memory database (like Redis) which 
+    stores all active Global IDs and their historical feature vectors.
+  - It calculates the Cosine Similarity between the incoming feature vector and 
+    the active vectors in the DB:
+      Similarity = dot(v1, v2) / (norm(v1) * norm(v2))
+  - Gating Threshold: 
+    * If the similarity is above a threshold (e.g., > 0.85), the server assigns
+      the existing Global ID to the person.
+    * If the similarity is low, the server creates a new Global ID (e.g., ID 107)
+      and registers their vector.
+
+
+3. THE Spatio-Temporal CONSTRAINT (CRITICAL FOR ACCURACY)
+--------------------------------------------------------------------------------
+If you only compare Re-ID features, you will get false matches (e.g., two people 
+wearing black shirts matching across campus). To fix this, you must apply the 
+"Spatio-Temporal Gating Rule" (Geography & Physics):
+
+  Rule: A person cannot teleport instantly from Camera 1 to Camera 2.
+
+To implement this:
+  1. Map the physical layout of your cameras. Let's say Cam 1 (Entrance) and 
+     Cam 2 (Main Hall) are 50 meters apart.
+  2. The travel time at normal walking speed (1.4 m/s) is ~35 seconds.
+  3. When a person disappears from Cam 1, we save their departure time.
+  4. When a person appears on Cam 2, the server ONLY compares their Re-ID 
+     features with people who disappeared from Cam 1 between 25 and 90 seconds 
+     ago!
+  5. By restricting the search space to logical transition windows, accuracy 
+     increases from ~60% to over 95%.
+
+
+4. STEP-BY-STEP IMPLEMENTATION CHECKLIST TO BUILD THIS
+--------------------------------------------------------------------------------
+
+[ ] STEP 1: Deploy a Central Server (FastAPI)
+    Create a lightweight central server that camera scripts can communicate with:
+    ----------------------------------------------------------------------------
+    from fastapi import FastAPI
+    import numpy as np
+
+    app = FastAPI()
+    # In-memory database: global_id -> list of feature vectors
+    global_features = {} 
+    next_global_id = 1
+
+    @app.post("/associate")
+    def associate_person(camera_id: str, local_id: int, features: list):
+        global next_global_id
+        feat_array = np.array(features)
+        
+        best_id = None
+        best_sim = -1.0
+        
+        # Compare with existing global IDs
+        for gid, stored_feats in global_features.items():
+            # Average vector comparison
+            avg_stored = np.mean(stored_feats, axis=0)
+            sim = np.dot(feat_array, avg_stored) / (np.linalg.norm(feat_array) * np.linalg.norm(avg_stored) + 1e-6)
+            if sim > best_sim:
+                best_sim = sim
+                best_id = gid
+        
+        # If match found, return existing Global ID
+        if best_sim > 0.85:
+            global_features[best_id].append(feat_array)
+            return {"global_id": best_id, "matched": True, "similarity": float(best_sim)}
+        
+        # Otherwise, create a new Global ID
+        new_id = next_global_id
+        next_global_id += 1
+        global_features[new_id] = [feat_array]
+        return {"global_id": new_id, "matched": False}
+    ----------------------------------------------------------------------------
+
+[ ] STEP 2: Modify local `app.py` on your cameras
+    Instead of calling local SQLite database queries, make an HTTP request to the
+    FastAPI central server at every frame or every N frames:
+    ----------------------------------------------------------------------------
+    import requests
+
+    def get_global_id(camera_id, local_track_id, feature_vector):
+        payload = {
+            "camera_id": camera_id,
+            "local_id": local_track_id,
+            "features": feature_vector.tolist()
+        }
+        res = requests.post("http://192.168.1.100:8000/associate", json=payload)
+        return res.json()["global_id"]
+    ----------------------------------------------------------------------------
+
+[ ] STEP 3: Implement Spatio-Temporal Gating in the FastAPI server
+    Store a timestamp for when a person leaves a camera zone and use it to restrict 
+    similarity matching only to valid travel-time windows.

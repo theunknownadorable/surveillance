@@ -1,0 +1,24 @@
+# ── Core ─────────────────────────────────────────────────────────────────── #
+streamlit>=1.35.0
+opencv-python>=4.9.0
+numpy>=1.26.0
+
+# ── Detection + Tracking ─────────────────────────────────────────────────── #
+# YOLOv8x-pose + ByteTrack (built in)
+ultralytics>=8.2.0
+
+# ── Deep learning backend ─────────────────────────────────────────────────── #
+# CPU-only install (safe default). If you have an NVIDIA GPU, replace with:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+torch>=2.2.0
+torchvision>=0.17.0
+
+# ── Re-ID (OSNet) — optional but recommended ─────────────────────────────── #
+# torchreid needs to be installed from source on some platforms.
+# Try: pip install torchreid
+# If it fails, the app falls back to histogram Re-ID automatically.
+torchreid>=0.2.5
+
+# ── Utilities ────────────────────────────────────────────────────────────── #
+scipy>=1.12.0
+Pillow>=10.3.0

@@ -1,0 +1,10 @@
+opencv-python
+numpy
+torch
+torchvision
+mediapipe<=0.10.15
+streamlit
+Pillow
+ultralytics
+av
+streamlit-webrtc

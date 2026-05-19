@@ -1,0 +1,30 @@
+# Virtual environment
+env/
+venv/
+.venv/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Large files, zip archives, and datasets
+*.zip
+*.tar
+*.gz
+*.rar
+videos/
+
+# Model checkpoints / weights
+*.pt
+*.pth
+*.onnx
+
+# Caches
+keypoints_cache/
+
+# Local configuration / IDEs
+.vscode/
+.idea/
+.DS_Store
